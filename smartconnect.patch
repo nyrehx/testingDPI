@@ -1,0 +1,2142 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+new file mode 100644
+index 0000000..7956db5
+--- /dev/null
++++ b/.github/workflows/build.yml
+@@ -0,0 +1,18 @@
++name: build
++on: [push, workflow_dispatch]
++jobs:
++  apk:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++        with:
++          submodules: recursive
++      - uses: actions/setup-java@v4
++        with:
++          distribution: temurin
++          java-version: 17
++      - run: bash ./gradlew assembleDebug
++      - uses: actions/upload-artifact@v4
++        with:
++          name: apk
++          path: app/build/outputs/apk/debug/*.apk
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 62d8efb..708edbf 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -9,7 +9,7 @@ android {
+ 
+     defaultConfig {
+         applicationId = "io.github.dovecoteescapee.byedpi"
+-        minSdk = 21
++        minSdk = 26
+         targetSdk = 34
+         versionCode = 10
+         versionName = "1.2.0"
+@@ -22,6 +22,13 @@ android {
+             abiFilters.add("x86")
+             abiFilters.add("x86_64")
+         }
++
++        externalNativeBuild {
++            cmake {
++                // ciadpi является исполняемым файлом: называем цель явно
++                targets.addAll(listOf("byedpi", "ciadpi"))
++            }
++        }
+     }
+ 
+     buildFeatures {
+@@ -36,6 +43,8 @@ android {
+             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+         }
+         debug {
++            // Ставится рядом с оригинальным ByeDPI, не конфликтуя с ним
++            applicationIdSuffix = ".smart"
+             buildConfigField("String", "VERSION_NAME",  "\"${defaultConfig.versionName}-debug\"")
+         }
+     }
+@@ -56,6 +65,13 @@ android {
+         viewBinding = true
+     }
+ 
++    // ciadpi запускается как файл из nativeLibraryDir: библиотеки должны распаковываться
++    packaging {
++        jniLibs {
++            useLegacyPackaging = true
++        }
++    }
++
+     // https://android.izzysoft.de/articles/named/iod-scan-apkchecks?lang=en#blobs
+     dependenciesInfo {
+         // Disables dependency metadata when building APKs.
+@@ -74,6 +90,7 @@ dependencies {
+     implementation("com.google.android.material:material:1.12.0")
+     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+     implementation("androidx.lifecycle:lifecycle-service:2.8.4")
++    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+     testImplementation("junit:junit:4.13.2")
+     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3dd4840..47bbe24 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -6,6 +6,11 @@
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE" />
++    <!-- Только для чтения SSID; без них используется отпечаток сети -->
++    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
++    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+     <uses-feature android:name="android.software.leanback"
+         android:required="false" />
+     <uses-feature android:name="android.hardware.touchscreen"
+@@ -55,6 +60,21 @@
+                 android:value="vpn" />
+         </service>
+ 
++        <service android:name=".services.SmartVpnService"
++            android:permission="android.permission.BIND_VPN_SERVICE"
++            android:foregroundServiceType="specialUse"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.net.VpnService"/>
++            </intent-filter>
++            <meta-data
++                android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
++                android:value="false" />
++            <property
++                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
++                android:value="vpn" />
++        </service>
++
+         <service android:name=".services.ByeDpiProxyService"
+             android:foregroundServiceType="specialUse"
+             android:exported="false">
+diff --git a/app/src/main/assets/strategies.json b/app/src/main/assets/strategies.json
+new file mode 100644
+index 0000000..b988951
+--- /dev/null
++++ b/app/src/main/assets/strategies.json
+@@ -0,0 +1,20 @@
++{
++  "version": 1,
++  "engine": "0.17.3",
++  "strategies": [
++    {"id": "split-sni",       "args": "-s 1+s",                               "note": "Простое разрезание внутри SNI: DPI без пересборки TCP"},
++    {"id": "disorder-1",      "args": "-d 1",                                 "note": "Первый сегмент уходит повторно, после второго: DPI без переупорядочивания"},
++    {"id": "tlsrec-sni",      "args": "-r 1+s",                               "note": "Деление TLS-записи: DPI, который не собирает записи"},
++    {"id": "disorder-tlsrec", "args": "-d 1 -r 1+s",                          "note": "Обе техники сразу: DPI, собирающий только TCP или только TLS"},
++    {"id": "disorder-sni",    "args": "-d 1+s",                               "note": "Disorder на позиции SNI"},
++    {"id": "multi-split",     "args": "-s 1 -d 3+s -s 6+s -d 9+s",            "note": "Много мелких сегментов: DPI с ограниченным буфером пересборки"},
++    {"id": "oob-1",           "args": "-o 1",                                 "note": "Байт с флагом URG: DPI учитывает его, а сервер выбрасывает из потока"},
++    {"id": "disoob-sni",      "args": "-q 1+s",                               "note": "OOB вместе с обратным порядком"},
++    {"id": "oob-tlsrec-auto", "args": "-o 1 -A t,r,s -d 1+s -r 1+s",          "note": "Лёгкий метод, при RST, редиректе или ошибке TLS переход на другой"},
++    {"id": "fake-ttl",        "args": "-f -1 -t 8",                           "note": "Ложный ClientHello с малым TTL. TTL зависит от числа хопов до DPI"},
++    {"id": "fake-md5",        "args": "-f -1 -S -t 8",                        "note": "Fake с TCP MD5: сервер отбрасывает пакет даже если тот дошёл"},
++    {"id": "fake-sni-tlsrec", "args": "-d 1 -f -1 -n www.google.com -r 1+s",  "note": "Fake с разрешённым SNI: фильтрация по списку доменов"},
++    {"id": "auto-ladder",     "args": "-d 1 -A t,r,s -s 1+s -r 1+s -A t,r,s -f -1 -t 6 -A t,r,s -o 1", "note": "Лестница из нескольких методов для смешанных фильтров"},
++    {"id": "aggressive",      "args": "-s 1 -q 1+s -d 5+s -f -1 -t 6 -r 1+s -a 1", "note": "Тяжёлая комбинация и ложный UDP-пакет для QUIC и голоса"}
++  ]
++}
+diff --git a/app/src/main/cpp/CMakeLists.txt b/app/src/main/cpp/CMakeLists.txt
+index dee3304..0232eca 100644
+--- a/app/src/main/cpp/CMakeLists.txt
++++ b/app/src/main/cpp/CMakeLists.txt
+@@ -12,3 +12,16 @@ target_compile_options(byedpi PRIVATE -std=c99 -O2 -D_XOPEN_SOURCE=500)
+ target_compile_definitions(byedpi PRIVATE ANDROID_APP)
+ 
+ target_link_libraries(byedpi PRIVATE android log)
++
++# ciadpi отдельным исполняемым файлом для автоподбора (свежее ядро, submodule byedpi-bin).
++# Имя lib*.so заставляет Gradle положить файл в APK и распаковать при установке.
++set(CIADPI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/byedpi-bin)
++add_executable(ciadpi
++    ${CIADPI_DIR}/packets.c ${CIADPI_DIR}/main.c ${CIADPI_DIR}/conev.c ${CIADPI_DIR}/proxy.c
++    ${CIADPI_DIR}/desync.c ${CIADPI_DIR}/mpool.c ${CIADPI_DIR}/extend.c)
++target_include_directories(ciadpi PRIVATE ${CIADPI_DIR})
++target_compile_options(ciadpi PRIVATE -std=c99 -O2)
++target_compile_definitions(ciadpi PRIVATE _DEFAULT_SOURCE)
++set_target_properties(ciadpi PROPERTIES
++    PREFIX "lib" SUFFIX ".so"
++    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
+index 45584a6..80a8bd5 100644
+--- a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
+@@ -17,12 +17,18 @@ import android.widget.Toast
+ import androidx.activity.result.contract.ActivityResultContracts
+ import androidx.appcompat.app.AppCompatActivity
+ import androidx.core.content.ContextCompat
++import androidx.core.view.isVisible
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.repeatOnLifecycle
+ import androidx.lifecycle.lifecycleScope
+ import io.github.dovecoteescapee.byedpi.R
+ import io.github.dovecoteescapee.byedpi.data.*
+ import io.github.dovecoteescapee.byedpi.fragments.MainSettingsFragment
+ import io.github.dovecoteescapee.byedpi.databinding.ActivityMainBinding
+ import io.github.dovecoteescapee.byedpi.services.ServiceManager
++import io.github.dovecoteescapee.byedpi.services.SmartVpnService
++import io.github.dovecoteescapee.byedpi.smart.SmartState
++import io.github.dovecoteescapee.byedpi.smart.SmartUiState
+ import io.github.dovecoteescapee.byedpi.services.appStatus
+ import io.github.dovecoteescapee.byedpi.utility.*
+ import kotlinx.coroutines.Dispatchers
+@@ -141,23 +147,34 @@ class MainActivity : AppCompatActivity() {
+ 
+         binding.statusButton.setOnClickListener {
+             val (status, _) = appStatus
+-            when (status) {
+-                AppStatus.Halted -> start()
+-                AppStatus.Running -> stop()
++            val smartBusy = SmartState.state.value.phase == SmartUiState.Phase.Working
++            when {
++                smartBusy || status == AppStatus.Running -> stop()
++                else -> start()
+             }
+         }
++        binding.reprobeButton.setOnClickListener {
++            SmartVpnService.send(this, SmartVpnService.ACTION_REPROBE)
++        }
++        observeSmartState()
+ 
+         val theme = getPreferences()
+             .getString("app_theme", null)
+         MainSettingsFragment.setTheme(theme ?: "system")
+ 
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+-            ContextCompat.checkSelfPermission(
+-                this,
+-                Manifest.permission.POST_NOTIFICATIONS
+-            ) != PackageManager.PERMISSION_GRANTED
+-        ) {
+-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
++        // Уведомления и необязательные разрешения (SSID, тип мобильной сети) одним запросом
++        val wanted = buildList {
++            add(Manifest.permission.ACCESS_FINE_LOCATION)
++            add(Manifest.permission.ACCESS_COARSE_LOCATION)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                add(Manifest.permission.POST_NOTIFICATIONS)
++                add(Manifest.permission.READ_BASIC_PHONE_STATE)
++            }
++        }.filter {
++            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
++        }
++        if (savedInstanceState == null && wanted.isNotEmpty()) {
++            requestPermissions(wanted.toTypedArray(), 1)
+         }
+     }
+ 
+@@ -226,6 +243,27 @@ class MainActivity : AppCompatActivity() {
+         ServiceManager.stop(this)
+     }
+ 
++    private fun observeSmartState() {
++        lifecycleScope.launch {
++            repeatOnLifecycle(Lifecycle.State.STARTED) {
++                SmartState.state.collect { state ->
++                    val idle = state.phase == SmartUiState.Phase.Idle
++                    val working = state.phase == SmartUiState.Phase.Working
++                    updateStatus()
++                    if (!idle) binding.statusText.text = state.status
++                    binding.smartProgress.isVisible = working
++                    binding.smartProgress.isIndeterminate = state.total == 0
++                    binding.smartProgress.max = state.total
++                    binding.smartProgress.progress = state.done
++                    binding.smartLog.text = state.log.takeLast(10).joinToString("\n")
++                    binding.reprobeButton.isVisible = state.phase == SmartUiState.Phase.Connected
++                    // Во время подбора кнопка позволяет отменить
++                    if (working) binding.statusButton.setText(R.string.vpn_disconnect)
++                }
++            }
++        }
++    }
++
+     private fun updateStatus() {
+         val (status, mode) = appStatus
+ 
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/services/ServiceManager.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/ServiceManager.kt
+index 696f0b5..33bbc48 100644
+--- a/app/src/main/java/io/github/dovecoteescapee/byedpi/services/ServiceManager.kt
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/ServiceManager.kt
+@@ -7,6 +7,9 @@ import androidx.core.content.ContextCompat
+ import io.github.dovecoteescapee.byedpi.data.Mode
+ import io.github.dovecoteescapee.byedpi.data.START_ACTION
+ import io.github.dovecoteescapee.byedpi.data.STOP_ACTION
++import io.github.dovecoteescapee.byedpi.smart.SmartState
++import io.github.dovecoteescapee.byedpi.smart.SmartUiState
++import io.github.dovecoteescapee.byedpi.utility.getPreferences
+ 
+ object ServiceManager {
+     private val TAG: String = ServiceManager::class.java.simpleName
+@@ -15,6 +18,11 @@ object ServiceManager {
+         when (mode) {
+             Mode.VPN -> {
+                 Log.i(TAG, "Starting VPN")
++                // Ручные аргументы включены: прежний сервис. Иначе автоподбор.
++                if (!context.getPreferences().getBoolean("byedpi_enable_cmd_settings", false)) {
++                    SmartVpnService.send(context, START_ACTION)
++                    return
++                }
+                 val intent = Intent(context, ByeDpiVpnService::class.java)
+                 intent.action = START_ACTION
+                 ContextCompat.startForegroundService(context, intent)
+@@ -31,6 +39,11 @@ object ServiceManager {
+ 
+     fun stop(context: Context) {
+         val (_, mode) = appStatus
++        val smart = SmartState.state.value.phase
++        if (smart == SmartUiState.Phase.Working || smart == SmartUiState.Phase.Connected) {
++            SmartVpnService.send(context, STOP_ACTION)
++            return
++        }
+         when (mode) {
+             Mode.VPN -> {
+                 Log.i(TAG, "Stopping VPN")
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
+new file mode 100644
+index 0000000..8cd4d21
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
+@@ -0,0 +1,239 @@
++package io.github.dovecoteescapee.byedpi.services
++
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.os.ParcelFileDescriptor
++import android.util.Log
++import androidx.core.content.ContextCompat
++import androidx.lifecycle.lifecycleScope
++import io.github.dovecoteescapee.byedpi.R
++import io.github.dovecoteescapee.byedpi.activities.MainActivity
++import io.github.dovecoteescapee.byedpi.core.TProxyService
++import io.github.dovecoteescapee.byedpi.data.*
++import io.github.dovecoteescapee.byedpi.smart.*
++import io.github.dovecoteescapee.byedpi.smart.core.DnsRelay
++import io.github.dovecoteescapee.byedpi.utility.createConnectionNotification
++import io.github.dovecoteescapee.byedpi.utility.registerNotificationChannel
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.cancelAndJoin
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
++import java.io.File
++
++class SmartVpnService : LifecycleVpnService() {
++    private lateinit var connector: SmartConnector
++    private var session: Job? = null
++    private val commands = Mutex()
++    private var tunFd: ParcelFileDescriptor? = null
++
++    override fun onCreate() {
++        super.onCreate()
++        connector = SmartConnector(applicationContext)
++        registerNotificationChannel(this, CHANNEL, R.string.vpn_channel_name)
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        super.onStartCommand(intent, flags, startId)
++        val action = intent?.action
++        if (action == STOP_ACTION) {
++            lifecycleScope.launch { shutdown() }
++            return START_NOT_STICKY
++        }
++        // Подбор долгий, а startForeground нужно вызвать сразу
++        foreground()
++        lifecycleScope.launch {
++            commands.withLock {
++                session?.cancelAndJoin()
++                session = lifecycleScope.launch { run(force = action == ACTION_REPROBE) }
++            }
++        }
++        return START_STICKY
++    }
++
++    override fun onRevoke() {
++        lifecycleScope.launch { shutdown() }
++    }
++
++    private suspend fun shutdown() {
++        commands.withLock {
++            session?.cancelAndJoin()
++            session = null
++        }
++        SmartState.reset()
++        publish(AppStatus.Halted, STOPPED_BROADCAST)
++        stopSelf()
++    }
++
++    /** Одна сессия: при смене сети collectLatest отменяет и пересобирает всё. */
++    private suspend fun run(force: Boolean) {
++        var forced = force
++        try {
++            NetworkMonitor(applicationContext).snapshots().collectLatest { network ->
++                val engine = SmartEngine(connector)
++                try {
++                    connect(engine, network, forced)
++                    forced = false
++                    watch(engine, network)
++                } finally {
++                    withContext(NonCancellable + Dispatchers.IO) {
++                        stopTunnel()
++                        engine.close()
++                    }
++                }
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            // В том числе отказ establish() и ошибки запуска бинарника
++            Log.e(TAG, "Smart connect failed", e)
++            SmartState.log(e.message ?: e.javaClass.simpleName)
++            SmartState.phase(SmartUiState.Phase.Failed, "Не удалось подключиться")
++            publish(AppStatus.Halted, FAILED_BROADCAST)
++            stopSelf()
++        }
++    }
++
++    private suspend fun connect(engine: SmartEngine, network: NetworkSnapshot, force: Boolean) {
++        SmartState.phase(SmartUiState.Phase.Working, "Подключение: ${network.label}")
++        val cached = if (force) null else connector.profiles.load(network.id)
++        if (cached != null) SmartState.log("Сохранённый профиль: ${cached.args.ifEmpty { "без обхода" }}")
++        engine.apply(cached ?: discoverWithRetry(network))
++        startTunnel(engine.relayPort)
++        publish(AppStatus.Running, STARTED_BROADCAST)
++        connected(network)
++
++        // Кэш применён сразу, а его свежесть проверяем уже при поднятом VPN
++        if (cached != null && !engine.isHealthy()) reprobe(engine, network)
++    }
++
++    /** Сразу после смены сети интернет может появиться не мгновенно. */
++    private suspend fun discoverWithRetry(network: NetworkSnapshot): Profile {
++        repeat(2) { attempt ->
++            try {
++                return connector.discover(network)
++            } catch (e: SmartFailure) {
++                SmartState.log("${e.message}. Повтор…")
++                delay(3_000L * (attempt + 1))
++            }
++        }
++        return connector.discover(network)
++    }
++
++    private suspend fun watch(engine: SmartEngine, network: NetworkSnapshot): Unit = coroutineScope {
++        var failures = 0
++        while (true) {
++            delay(CHECK_INTERVAL_MS)
++            engine.restartIfDead()
++            failures = if (engine.isHealthy()) 0 else failures + 1
++            if (failures >= 2) {
++                reprobe(engine, network)
++                failures = 0
++            }
++        }
++    }
++
++    /** Туннель остаётся поднятым: меняется только содержимое за ретранслятором. */
++    private suspend fun reprobe(engine: SmartEngine, network: NetworkSnapshot) {
++        SmartState.phase(SmartUiState.Phase.Working, "Переподбор…")
++        try {
++            engine.apply(connector.discover(network))
++        } catch (e: SmartFailure) {
++            connector.profiles.remove(network.id)
++            SmartState.log(e.message.orEmpty())
++        }
++        connected(network)
++    }
++
++    private fun connected(network: NetworkSnapshot) =
++        SmartState.phase(SmartUiState.Phase.Connected, "Подключено: ${network.label}")
++
++    private fun startTunnel(port: Int) {
++        val config = File(cacheDir, "smart-tun.yml")
++        config.writeText(
++            """
++            |misc:
++            |  task-stack-size: 81920
++            |socks5:
++            |  mtu: 8500
++            |  address: 127.0.0.1
++            |  port: $port
++            |  udp: udp
++            """.trimMargin()
++        )
++        val builder = Builder()
++            .setSession("ByeDPI Smart")
++            .setConfigureIntent(
++                PendingIntent.getActivity(
++                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
++                )
++            )
++            .addAddress("10.10.10.10", 32)
++            .addRoute("0.0.0.0", 0)
++            // IPv6 заворачиваем в туннель, чтобы трафик не уходил мимо обхода
++            .addAddress("fd00::1", 128)
++            .addRoute("::", 0)
++            .addDnsServer(DnsRelay.VIRTUAL_DNS)
++            .addDisallowedApplication(packageName)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
++        val fd = builder.establish() ?: throw SmartFailure("Система не выдала VPN-интерфейс")
++        tunFd = fd
++        TProxyService.TProxyStartService(config.absolutePath, fd.fd)
++    }
++
++    private fun stopTunnel() {
++        val fd = tunFd ?: return
++        TProxyService.TProxyStopService()
++        fd.close()
++        tunFd = null
++    }
++
++    private fun publish(status: AppStatus, broadcast: String) {
++        setStatus(status, Mode.VPN)
++        sendBroadcast(
++            Intent(broadcast).setPackage(packageName).putExtra(SENDER, Sender.VPN.ordinal)
++        )
++    }
++
++    private fun foreground() {
++        val notification = createConnectionNotification(
++            this, CHANNEL, R.string.notification_title,
++            R.string.vpn_notification_content, SmartVpnService::class.java,
++        )
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
++        } else {
++            startForeground(ID, notification)
++        }
++    }
++
++    override fun onDestroy() {
++        // lifecycleScope уже отменяется; finally в run() закрывает туннель и процессы
++        super.onDestroy()
++        // Сообщение об ошибке должно остаться на экране
++        if (SmartState.state.value.phase != SmartUiState.Phase.Failed) SmartState.reset()
++    }
++
++    companion object {
++        private const val TAG = "SmartVpnService"
++        private const val CHANNEL = "ByeDPISmart"
++        private const val ID = 3
++        private const val CHECK_INTERVAL_MS = 5 * 60_000L
++        const val ACTION_REPROBE = "io.github.dovecoteescapee.byedpi.REPROBE"
++
++        fun send(context: Context, action: String) {
++            val intent = Intent(context, SmartVpnService::class.java).setAction(action)
++            ContextCompat.startForegroundService(context, intent)
++        }
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
+new file mode 100644
+index 0000000..e4f2de1
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/NetworkMonitor.kt
+@@ -0,0 +1,125 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import android.Manifest
++import android.content.Context
++import android.content.pm.PackageManager
++import android.net.ConnectivityManager
++import android.net.LinkProperties
++import android.net.Network
++import android.net.NetworkCapabilities
++import android.net.wifi.WifiInfo
++import android.os.Build
++import android.telephony.SubscriptionManager
++import android.telephony.TelephonyManager
++import kotlinx.coroutines.channels.awaitClose
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.callbackFlow
++import kotlinx.coroutines.flow.conflate
++import kotlinx.coroutines.flow.distinctUntilChanged
++import java.security.MessageDigest
++
++data class NetworkSnapshot(
++    val id: String,
++    val label: String,
++    val network: Network,
++    val dnsServers: List<String>,
++)
++
++/**
++ * Физическая сеть устройства. Наше приложение исключено из VPN, поэтому его
++ * «сеть по умолчанию» остаётся Wi-Fi или мобильной даже при поднятом туннеле.
++ */
++class NetworkMonitor(private val context: Context) {
++    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
++
++    fun snapshots(): Flow<NetworkSnapshot> = callbackFlow {
++        var caps: NetworkCapabilities? = null
++        var link: LinkProperties? = null
++
++        fun emit(network: Network) {
++            val c = caps ?: return
++            val l = link ?: return
++            if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
++            trySend(snapshot(network, c, l))
++        }
++
++        fun onCaps(network: Network, c: NetworkCapabilities) {
++            caps = c
++            emit(network)
++        }
++
++        fun onLink(network: Network, l: LinkProperties) {
++            link = l
++            emit(network)
++        }
++
++        // FLAG_INCLUDE_LOCATION_INFO нужен для SSID на Android 12+
++        val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
++                override fun onCapabilitiesChanged(network: Network, c: NetworkCapabilities) =
++                    onCaps(network, c)
++
++                override fun onLinkPropertiesChanged(network: Network, l: LinkProperties) =
++                    onLink(network, l)
++            }
++        } else {
++            object : ConnectivityManager.NetworkCallback() {
++                override fun onCapabilitiesChanged(network: Network, c: NetworkCapabilities) =
++                    onCaps(network, c)
++
++                override fun onLinkPropertiesChanged(network: Network, l: LinkProperties) =
++                    onLink(network, l)
++            }
++        }
++        connectivity.registerDefaultNetworkCallback(callback)
++        awaitClose { connectivity.unregisterNetworkCallback(callback) }
++    }.distinctUntilChanged { a, b -> a.id == b.id && a.network == b.network }.conflate()
++
++    private fun snapshot(
++        network: Network,
++        caps: NetworkCapabilities,
++        link: LinkProperties,
++    ): NetworkSnapshot {
++        val dns = link.dnsServers.mapNotNull { it.hostAddress }
++        val (key, label) = when {
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
++                val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++                    (caps.transportInfo as? WifiInfo)?.ssid
++                        ?.takeUnless { it == "<unknown ssid>" }
++                } else null
++                // Без разрешения на геолокацию SSID скрыт: берём отпечаток сети
++                val gateway = link.routes.firstOrNull { it.isDefaultRoute }
++                    ?.gateway?.hostAddress
++                "wifi:" + (ssid ?: "${link.domains}|$gateway|${dns.sorted()}") to
++                    "Wi-Fi ${ssid ?: ""}".trim()
++            }
++
++            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> mobileKey()
++            else -> "other:${dns.sorted()}" to "Другая сеть"
++        }
++        return NetworkSnapshot(hash(key), label, network, dns)
++    }
++
++    private fun mobileKey(): Pair<String, String> {
++        var telephony = context.getSystemService(TelephonyManager::class.java)
++        val subscription = SubscriptionManager.getDefaultDataSubscriptionId()
++        if (subscription != SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
++            telephony = telephony.createForSubscriptionId(subscription)
++        }
++        val operator = telephony.networkOperator // MCC+MNC
++        val allowed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
++            context.checkSelfPermission(Manifest.permission.READ_BASIC_PHONE_STATE) ==
++            PackageManager.PERMISSION_GRANTED
++        // LTE и 5G объединены, чтобы переключения между ними не рвали соединение
++        val type = when (if (allowed) telephony.dataNetworkType else 0) {
++            TelephonyManager.NETWORK_TYPE_UNKNOWN -> "any"
++            TelephonyManager.NETWORK_TYPE_LTE, TelephonyManager.NETWORK_TYPE_NR -> "4g5g"
++            else -> "legacy"
++        }
++        return "cell:$operator:$type" to "${telephony.networkOperatorName} ($operator)"
++    }
++
++    private fun hash(value: String): String =
++        MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
++            .take(12).joinToString("") { "%02x".format(it) }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
+new file mode 100644
+index 0000000..b82e117
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
+@@ -0,0 +1,124 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import android.content.Context
++import io.github.dovecoteescapee.byedpi.smart.core.*
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.File
++import java.io.IOException
++import java.net.Inet4Address
++import java.net.InetAddress
++import java.net.UnknownHostException
++
++class SmartFailure(message: String) : IOException(message)
++
++/** Подбор «DNS + стратегия» для конкретной сети. */
++class SmartConnector(context: Context) {
++    val launcher = CiadpiProcess.Launcher(
++        File(context.applicationInfo.nativeLibraryDir, "libciadpi.so")
++    )
++    val profiles = ProfileStore(context)
++    private val strategies = StrategyRepository(context)
++    private val selector = DnsSelector()
++
++    fun prober(dns: DnsUpstream) = AutoProber(launcher, resolve = { host -> resolve(dns, host) })
++
++    suspend fun discover(network: NetworkSnapshot): Profile {
++        val list = withContext(Dispatchers.IO) { strategies.load() }
++        val (resolver, bootstrap) = chooseResolver(network, list)
++        SmartState.log("DNS: ${resolver.id} (${resolver.ip})")
++
++        // Если DoH/DoT открывается только через десинхронизацию, держим вспомогательный ciadpi
++        val helper = bootstrap?.let { launcher.start(it.argList) }
++        try {
++            return probe(network, list, resolver, helper?.port)
++        } finally {
++            helper?.close()
++        }
++    }
++
++    private suspend fun probe(
++        network: NetworkSnapshot,
++        list: List<Strategy>,
++        resolver: Resolver,
++        dnsProxyPort: Int?,
++    ): Profile {
++        val dialer = dnsProxyPort?.let { Dialer.socks(it) } ?: Dialer.Direct
++        val outcome = DnsUpstream(resolver, dialer).use { dns ->
++            prober(dns).findBest(list) { event ->
++                when (event) {
++                    is ProbeEvent.Baseline -> SmartState.log(
++                        "Напрямую: ${event.results.count { it.ok }}/${event.results.size}"
++                    )
++                    is ProbeEvent.Tested -> {
++                        val s = event.score
++                        SmartState.progress(event.done, event.total)
++                        SmartState.log(
++                            "${s.strategy.id}: ${(s.successRate * 100).toInt()}%" +
++                                if (s.successRate > 0) ", ${s.medianTtfbMs} мс" else ""
++                        )
++                    }
++                    is ProbeEvent.Verifying ->
++                        SmartState.log("Перепроверка: ${event.finalists.joinToString { it.id }}")
++                }
++            }
++        }
++        val args = when (outcome) {
++            is ProbeOutcome.Found -> outcome.best.strategy.args
++            ProbeOutcome.NotNeeded -> ""
++            ProbeOutcome.NoNetwork -> throw SmartFailure("Нет интернета или нет доступа даже к ya.ru")
++            ProbeOutcome.NothingWorks -> throw SmartFailure("Ни одна стратегия не сработала")
++        }
++        return Profile(args, resolver, dnsProxyPort != null, System.currentTimeMillis())
++            .also { profiles.save(network.id, it) }
++    }
++
++    private suspend fun chooseResolver(
++        network: NetworkSnapshot,
++        list: List<Strategy>,
++    ): Pair<Resolver, Strategy?> {
++        SmartState.log("Проверка DNS…")
++        val health = selector.diagnose { host -> systemResolve(network, host) }
++        val system = network.dnsServers
++            .firstOrNull { runCatching { InetAddress.getByName(it) is Inet4Address }.getOrDefault(false) }
++        if (health.healthy && system != null) {
++            return Resolver("system", Resolver.Protocol.UDP, system) to null
++        }
++        SmartState.log(
++            "DNS неисправен: подмена ${health.spoofedDomains}, " +
++                "нет ответа ${health.failedDomains}, перехват UDP=${health.udpIntercepted}"
++        )
++
++        val direct = selector.rank()
++        direct.firstOrNull { it.resolver.encrypted }?.let { return it.resolver to null }
++
++        // Шифрованные не прошли напрямую: пробуем TLS к резолверу через десинхронизацию
++        for (strategy in list.take(4)) {
++            val viaProxy = try {
++                launcher.start(strategy.argList).use { proxy ->
++                    selector.rank(
++                        Resolver.PUBLIC.filter { it.encrypted },
++                        Dialer.socks(proxy.port),
++                    )
++                }
++            } catch (e: IOException) {
++                emptyList()
++            }
++            viaProxy.firstOrNull()?.let { return it.resolver to strategy }
++        }
++        val plain = direct.firstOrNull() ?: throw SmartFailure("Нет рабочего DNS")
++        return plain.resolver to null
++    }
++
++    private suspend fun systemResolve(network: NetworkSnapshot, host: String): List<InetAddress> =
++        withContext(Dispatchers.IO) {
++            network.network.getAllByName(host).filterIsInstance<Inet4Address>()
++        }
++
++    private suspend fun resolve(dns: DnsUpstream, host: String): List<InetAddress> {
++        val query = DnsCodec.query(host)
++        val answer = DnsCodec.parse(query, dns.exchange(query))
++        if (answer.addresses.isEmpty()) throw UnknownHostException(host)
++        return answer.addresses
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
+new file mode 100644
+index 0000000..5510191
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
+@@ -0,0 +1,65 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import io.github.dovecoteescapee.byedpi.smart.core.*
++import java.io.Closeable
++import java.io.IOException
++
++/**
++ * Работающая связка «ретранслятор -> ciadpi». Стратегию и DNS можно заменить
++ * без перезапуска VPN: порт ретранслятора, известный tun2socks, не меняется.
++ */
++class SmartEngine(private val connector: SmartConnector) : Closeable {
++    private var proxy: CiadpiProcess? = null
++    private var relay: DnsRelay? = null
++    private var dns: DnsUpstream? = null
++    private var profile: Profile? = null
++
++    val relayPort: Int get() = checkNotNull(relay).port
++
++    suspend fun apply(next: Profile) {
++        val process = connector.launcher.start(Strategy("active", next.args).argList)
++        val dialer = if (next.dnsViaProxy) Dialer.socks(process.port) else Dialer.Direct
++        val upstream = DnsUpstream(next.resolver, dialer)
++
++        val oldProxy = proxy
++        val oldDns = dns
++        proxy = process
++        dns = upstream
++        profile = next
++        relay?.let {
++            it.upstreamPort = process.port
++            it.dns = upstream
++        } ?: run { relay = DnsRelay(process.port, upstream).start() }
++        oldProxy?.close()
++        oldDns?.close()
++    }
++
++    /** false, если процесс умер, не резолвится DNS или цели перестали открываться. */
++    suspend fun isHealthy(): Boolean {
++        val process = proxy?.takeIf { it.isAlive } ?: return false
++        val upstream = dns ?: return false
++        return try {
++            val query = DnsCodec.query("ya.ru")
++            DnsCodec.parse(query, upstream.exchange(query))
++            connector.prober(upstream).isHealthy(process.port)
++        } catch (e: IOException) {
++            false
++        }
++    }
++
++    /** ciadpi упал, а профиль верен: поднимаем заново. */
++    suspend fun restartIfDead() {
++        val current = profile ?: return
++        if (proxy?.isAlive != true) apply(current)
++    }
++
++    override fun close() {
++        relay?.close()
++        proxy?.close()
++        dns?.close()
++        relay = null
++        proxy = null
++        dns = null
++        profile = null
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt
+new file mode 100644
+index 0000000..6745737
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartState.kt
+@@ -0,0 +1,32 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.update
++
++data class SmartUiState(
++    val phase: Phase = Phase.Idle,
++    val status: String = "Отключено",
++    val done: Int = 0,
++    val total: Int = 0,
++    val log: List<String> = emptyList(),
++) {
++    enum class Phase { Idle, Working, Connected, Failed }
++}
++
++/** Связь сервиса и UI. Не держит ссылок на Activity или Context. */
++object SmartState {
++    private val mutable = MutableStateFlow(SmartUiState())
++    val state = mutable.asStateFlow()
++
++    fun reset() {
++        mutable.value = SmartUiState()
++    }
++
++    fun phase(phase: SmartUiState.Phase, status: String) =
++        mutable.update { it.copy(phase = phase, status = status, done = 0, total = 0) }
++
++    fun progress(done: Int, total: Int) = mutable.update { it.copy(done = done, total = total) }
++
++    fun log(line: String) = mutable.update { it.copy(log = (it.log + line).takeLast(200)) }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
+new file mode 100644
+index 0000000..966bf8a
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
+@@ -0,0 +1,119 @@
++package io.github.dovecoteescapee.byedpi.smart
++
++import android.content.Context
++import io.github.dovecoteescapee.byedpi.smart.core.Resolver
++import io.github.dovecoteescapee.byedpi.smart.core.Strategy
++import org.json.JSONException
++import org.json.JSONObject
++import java.io.File
++import java.io.IOException
++
++/** [args] пустой: обход не нужен, ciadpi запускается без десинхронизации. */
++data class Profile(
++    val args: String,
++    val resolver: Resolver,
++    val dnsViaProxy: Boolean,
++    val savedAt: Long,
++)
++
++class ProfileStore(context: Context) {
++    private val prefs = context.getSharedPreferences("smart_profiles", Context.MODE_PRIVATE)
++
++    fun load(networkId: String): Profile? {
++        val raw = prefs.getString(networkId, null) ?: return null
++        return try {
++            val json = JSONObject(raw)
++            val r = json.getJSONObject("resolver")
++            Profile(
++                json.getString("args"),
++                Resolver(
++                    r.getString("id"),
++                    Resolver.Protocol.valueOf(r.getString("protocol")),
++                    r.getString("ip"),
++                    r.getString("tlsName"),
++                    r.getString("path"),
++                ),
++                json.getBoolean("dnsViaProxy"),
++                json.getLong("savedAt"),
++            ).takeIf { System.currentTimeMillis() - it.savedAt < MAX_AGE_MS }
++        } catch (e: JSONException) {
++            null
++        } catch (e: IllegalArgumentException) {
++            null
++        }
++    }
++
++    fun save(networkId: String, profile: Profile) {
++        val r = profile.resolver
++        val resolver = JSONObject()
++            .put("id", r.id).put("protocol", r.protocol.name).put("ip", r.ip)
++            .put("tlsName", r.tlsName).put("path", r.path)
++        val json = JSONObject()
++            .put("args", profile.args).put("resolver", resolver)
++            .put("dnsViaProxy", profile.dnsViaProxy).put("savedAt", profile.savedAt)
++        prefs.edit().putString(networkId, json.toString()).apply()
++    }
++
++    fun remove(networkId: String) = prefs.edit().remove(networkId).apply()
++
++    private companion object {
++        const val MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
++    }
++}
++
++/**
++ * Стратегии из assets; более новая версия может лежать в filesDir/strategies.json.
++ * Файл извне не должен менять адрес прослушивания или читать файлы, поэтому
++ * разрешены только флаги десинхронизации.
++ */
++class StrategyRepository(private val context: Context) {
++    private val downloaded get() = File(context.filesDir, FILE)
++
++    fun load(): List<Strategy> {
++        val bundled = parse(context.assets.open(FILE).bufferedReader().use { it.readText() })
++        val update = try {
++            downloaded.takeIf { it.exists() }?.let { parse(it.readText()) }
++        } catch (e: IOException) {
++            null
++        } catch (e: JSONException) {
++            null
++        } catch (e: IllegalArgumentException) {
++            null
++        }
++        return (update?.takeIf { it.first > bundled.first } ?: bundled).second
++    }
++
++    /** Для обновления с сервера: скачайте текст по HTTPS и передайте сюда. */
++    fun install(json: String) {
++        parse(json)
++        val temp = File(context.filesDir, "$FILE.tmp")
++        temp.writeText(json)
++        if (!temp.renameTo(downloaded)) throw IOException("Не удалось сохранить $FILE")
++    }
++
++    private fun parse(text: String): Pair<Int, List<Strategy>> {
++        val root = JSONObject(text)
++        val array = root.getJSONArray("strategies")
++        val list = (0 until array.length()).map { i ->
++            val item = array.getJSONObject(i)
++            Strategy(item.getString("id"), item.getString("args"), item.optString("note"))
++                .also { validate(it) }
++        }
++        require(list.isNotEmpty())
++        return root.getInt("version") to list
++    }
++
++    private fun validate(strategy: Strategy) {
++        strategy.argList.filter { it.startsWith("-") && it.toIntOrNull() == null }.forEach {
++            require(it in ALLOWED) { "${strategy.id}: флаг $it запрещён" }
++        }
++    }
++
++    private companion object {
++        const val FILE = "strategies.json"
++        val ALLOWED = setOf(
++            "-s", "-d", "-o", "-q", "-f", "-t", "-r", "-A", "-a", "-S", "-n",
++            "-O", "-Q", "-e", "-M", "-m", "-K", "-R", "-T", "-L", "-Y",
++        )
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/AutoProber.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/AutoProber.kt
+new file mode 100644
+index 0000000..01fcafa
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/AutoProber.kt
+@@ -0,0 +1,245 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Semaphore
++import kotlinx.coroutines.sync.withPermit
++import kotlinx.coroutines.withContext
++import java.io.IOException
++import java.net.ConnectException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.net.SocketTimeoutException
++import java.util.concurrent.atomic.AtomicInteger
++import javax.net.ssl.SSLException
++import javax.net.ssl.SSLSocketFactory
++
++data class Strategy(val id: String, val args: String, val note: String = "") {
++    val argList: List<String> get() = args.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
++}
++
++/** [minBytes] ловит «замирание» соединения после первых килобайт. */
++data class Target(
++    val host: String,
++    val path: String = "/",
++    val minBytes: Int = 0,
++    val port: Int = 443,
++)
++
++enum class Failure { DNS, CONNECT, TIMEOUT, TLS, RESET, IO }
++
++data class ProbeResult(
++    val target: Target,
++    val handshakeMs: Long = -1,
++    val ttfbMs: Long = -1,
++    val failure: Failure? = null,
++) {
++    val ok: Boolean get() = failure == null
++}
++
++data class StrategyScore(val strategy: Strategy, val results: List<ProbeResult>) {
++    val successRate: Double =
++        if (results.isEmpty()) 0.0 else results.count { it.ok }.toDouble() / results.size
++    val medianTtfbMs: Long =
++        results.filter { it.ok }.map { it.ttfbMs }.sorted()
++            .let { if (it.isEmpty()) Long.MAX_VALUE else it[it.size / 2] }
++}
++
++sealed interface ProbeEvent {
++    data class Baseline(val results: List<ProbeResult>) : ProbeEvent
++    data class Tested(val score: StrategyScore, val done: Int, val total: Int) : ProbeEvent
++    data class Verifying(val finalists: List<Strategy>) : ProbeEvent
++}
++
++sealed interface ProbeOutcome {
++    data class Found(val best: StrategyScore, val ranking: List<StrategyScore>) : ProbeOutcome
++    /** Все цели открываются напрямую. */
++    object NotNeeded : ProbeOutcome
++    /** Не отвечает даже контрольный сайт: проблема не в DPI. */
++    object NoNetwork : ProbeOutcome
++    object NothingWorks : ProbeOutcome
++}
++
++class AutoProber(
++    private val launcher: CiadpiProcess.Launcher,
++    private val resolve: suspend (String) -> List<InetAddress>,
++    private val targets: List<Target> = DEFAULT_TARGETS,
++    private val control: Target = Target("ya.ru"),
++    private val parallelism: Int = 3,
++    private val timeoutMs: Int = 4_000,
++    private val enoughWinners: Int = 4,
++    private val finalRounds: Int = 3,
++    private val tlsFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
++) {
++    suspend fun findBest(
++        strategies: List<Strategy>,
++        onEvent: (ProbeEvent) -> Unit = {},
++    ): ProbeOutcome {
++        val addresses = resolveAll(targets + control)
++
++        val baseline = probeAll(targets + control, addresses, Dialer.Direct)
++        onEvent(ProbeEvent.Baseline(baseline))
++        if (!baseline.last().ok) return ProbeOutcome.NoNetwork
++        val blocked = baseline.dropLast(1).filterNot { it.ok }.map { it.target }
++        if (blocked.isEmpty()) return ProbeOutcome.NotNeeded
++
++        // Этап 1: быстрый отсев. Порядок списка: от лёгких стратегий к тяжёлым
++        val gate = Semaphore(parallelism)
++        val winners = AtomicInteger()
++        val done = AtomicInteger()
++        val screened = coroutineScope {
++            strategies.map { strategy ->
++                async {
++                    gate.withPermit {
++                        if (winners.get() >= enoughWinners) return@withPermit null
++                        val score = score(strategy, blocked, addresses, rounds = 1)
++                        if (score.successRate == 1.0) winners.incrementAndGet()
++                        onEvent(ProbeEvent.Tested(score, done.incrementAndGet(), strategies.size))
++                        score
++                    }
++                }
++            }.awaitAll().filterNotNull()
++        }
++
++        // Этап 2: финалисты по очереди, чтобы замеры задержки не мешали друг другу
++        val finalists = screened.filter { it.successRate > 0 }
++            .sortedWith(RANKING)
++            .take(enoughWinners)
++        if (finalists.isEmpty()) return ProbeOutcome.NothingWorks
++        onEvent(ProbeEvent.Verifying(finalists.map { it.strategy }))
++
++        val ranking = finalists
++            .map { score(it.strategy, blocked, addresses, finalRounds) }
++            .sortedWith(RANKING)
++        val best = ranking.first()
++        return if (best.successRate == 0.0) ProbeOutcome.NothingWorks
++        else ProbeOutcome.Found(best, ranking)
++    }
++
++    /** Фоновая проверка уже работающего прокси. */
++    suspend fun isHealthy(socksPort: Int): Boolean {
++        val sample = targets.take(3)
++        val results = probeAll(sample, resolveAll(sample), Dialer.socks(socksPort))
++        return results.count { it.ok } * 2 > results.size
++    }
++
++    private suspend fun score(
++        strategy: Strategy,
++        subset: List<Target>,
++        addresses: Map<String, InetAddress>,
++        rounds: Int,
++    ): StrategyScore = try {
++        val results = mutableListOf<ProbeResult>()
++        repeat(rounds) {
++            // Новый процесс на каждый раунд: ciadpi кэширует выбор -A по IP
++            launcher.start(strategy.argList).use { proxy ->
++                results += probeAll(subset, addresses, Dialer.socks(proxy.port))
++            }
++        }
++        StrategyScore(strategy, results)
++    } catch (e: IOException) {
++        StrategyScore(strategy, subset.map { ProbeResult(it, failure = Failure.IO) })
++    }
++
++    private suspend fun resolveAll(list: List<Target>): Map<String, InetAddress> =
++        coroutineScope {
++            list.map { t ->
++                async {
++                    val ip = try {
++                        resolve(t.host).firstOrNull()
++                    } catch (e: IOException) {
++                        null
++                    }
++                    t.host to ip
++                }
++            }.awaitAll().mapNotNull { (host, ip) -> ip?.let { host to it } }.toMap()
++        }
++
++    private suspend fun probeAll(
++        list: List<Target>,
++        addresses: Map<String, InetAddress>,
++        dialer: Dialer,
++    ): List<ProbeResult> = coroutineScope {
++        list.map { async { probe(it, addresses[it.host], dialer) } }.awaitAll()
++    }
++
++    suspend fun probe(target: Target, ip: InetAddress?, dialer: Dialer): ProbeResult {
++        if (ip == null) return ProbeResult(target, failure = Failure.DNS)
++        val socket = Socket()
++        return coroutineScope {
++            // Закрытие сокета прерывает блокирующий ввод-вывод при отмене и по общему дедлайну
++            val watchdog = launch {
++                try {
++                    delay(timeoutMs * 2L)
++                } finally {
++                    runCatching { socket.close() }
++                }
++            }
++            try {
++                withContext(Dispatchers.IO) { exchange(target, ip, dialer, socket) }
++            } catch (e: IOException) {
++                ensureActive()
++                ProbeResult(target, failure = classify(e))
++            } finally {
++                watchdog.cancel()
++            }
++        }
++    }
++
++    private fun exchange(target: Target, ip: InetAddress, dialer: Dialer, socket: Socket): ProbeResult {
++        val start = System.nanoTime()
++        fun elapsed() = (System.nanoTime() - start) / 1_000_000
++
++        dialer.dial(InetSocketAddress(ip, target.port), timeoutMs, socket)
++        tlsHandshake(tlsFactory, socket, target.host, target.port).use { tls ->
++            val handshake = elapsed()
++            tls.outputStream.write(
++                ("GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\n" +
++                    "User-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\n" +
++                    "Connection: close\r\n\r\n").toByteArray()
++            )
++            val buffer = ByteArray(8192)
++            val input = tls.inputStream
++            var total = input.read(buffer)
++            val ttfb = elapsed()
++            if (total < 5 || !String(buffer, 0, 5, Charsets.US_ASCII).startsWith("HTTP/")) {
++                return ProbeResult(target, handshake, failure = Failure.RESET)
++            }
++            // Любой HTTP-статус годится; EOF раньше minBytes означает короткий ответ
++            while (total < target.minBytes) {
++                val n = input.read(buffer)
++                if (n < 0) break
++                total += n
++            }
++            return ProbeResult(target, handshake, ttfb)
++        }
++    }
++
++    private fun classify(e: IOException): Failure = when {
++        e is SocketTimeoutException -> Failure.TIMEOUT
++        e is ConnectException -> Failure.CONNECT
++        e.message?.contains("reset", ignoreCase = true) == true -> Failure.RESET
++        e is SSLException -> Failure.TLS
++        else -> Failure.IO
++    }
++
++    companion object {
++        private val RANKING = compareByDescending<StrategyScore> { it.successRate }
++            .thenBy { it.medianTtfbMs }
++
++        val DEFAULT_TARGETS = listOf(
++            Target("www.youtube.com", minBytes = 65_536),
++            Target("redirector.googlevideo.com", "/generate_204"),
++            Target("discord.com", minBytes = 65_536),
++            Target("i.ytimg.com", "/vi/jNQXAC9IVRw/hqdefault.jpg", minBytes = 8_192),
++            Target("rutracker.org", "/forum/index.php", minBytes = 32_768),
++            Target("x.com", minBytes = 16_384),
++        )
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt
+new file mode 100644
+index 0000000..38c679a
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/CiadpiProcess.kt
+@@ -0,0 +1,96 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++import java.io.Closeable
++import java.io.File
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.ServerSocket
++import java.net.Socket
++import java.util.concurrent.TimeUnit
++import kotlin.concurrent.thread
++
++/**
++ * Один процесс ciadpi на один порт. Отдельный процесс вместо JNI: у ядра глобальное
++ * состояние, поэтому в одном процессе нельзя держать две стратегии одновременно.
++ */
++class CiadpiProcess private constructor(
++    private val process: Process,
++    val port: Int,
++) : Closeable {
++
++    val isAlive: Boolean get() = process.isAlive
++
++    /** Гарантированно завершает и «дожидается» процесс, чтобы не оставлять зомби. */
++    override fun close() {
++        process.destroy()
++        val interrupted = Thread.interrupted()
++        try {
++            if (!process.waitFor(500, TimeUnit.MILLISECONDS)) {
++                process.destroyForcibly().waitFor(1, TimeUnit.SECONDS)
++            }
++        } catch (e: InterruptedException) {
++            process.destroyForcibly()
++            Thread.currentThread().interrupt()
++        } finally {
++            if (interrupted) Thread.currentThread().interrupt()
++        }
++    }
++
++    class Launcher(private val binary: File) {
++        suspend fun start(args: List<String>): CiadpiProcess {
++            var handle: CiadpiProcess? = null
++            var delivered = false
++            try {
++                withContext(Dispatchers.IO) {
++                    val started = spawn(args)
++                    handle = started
++                    if (!awaitReady(started)) {
++                        throw IOException("ciadpi не запустился: ${args.joinToString(" ")}")
++                    }
++                }
++                delivered = true
++                return handle!!
++            } finally {
++                // Отмена может прийти и на выходе из withContext: процесс не теряем
++                if (!delivered) handle?.close()
++            }
++        }
++
++        private fun spawn(args: List<String>): CiadpiProcess {
++            val port = freePort()
++            val command = listOf(binary.absolutePath, "-i", "127.0.0.1", "-p", "$port") + args
++            val process = ProcessBuilder(command).redirectErrorStream(true).start()
++            // Непрочитанный вывод переполнит pipe и остановит ciadpi
++            thread(isDaemon = true, name = "ciadpi-log-$port") {
++                try {
++                    val sink = ByteArray(4096)
++                    process.inputStream.use { while (it.read(sink) >= 0) Unit }
++                } catch (_: IOException) {
++                }
++            }
++            return CiadpiProcess(process, port)
++        }
++
++        private suspend fun awaitReady(handle: CiadpiProcess): Boolean {
++            repeat(50) {
++                if (!handle.isAlive) return false
++                try {
++                    Socket().use { s ->
++                        s.connect(InetSocketAddress("127.0.0.1", handle.port), 100)
++                        return true
++                    }
++                } catch (_: IOException) {
++                    delay(20)
++                }
++            }
++            return false
++        }
++
++        private fun freePort(): Int =
++            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt
+new file mode 100644
+index 0000000..8d65e41
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Dns.kt
+@@ -0,0 +1,236 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import java.io.ByteArrayOutputStream
++import java.io.Closeable
++import java.io.DataInputStream
++import java.io.DataOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.util.concurrent.ConcurrentLinkedQueue
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++import kotlin.random.Random
++
++object DnsCodec {
++    class Answer(val rcode: Int, val addresses: List<InetAddress>)
++
++    fun query(name: String, id: Int = Random.nextInt(0x10000)): ByteArray {
++        val bytes = ByteArrayOutputStream()
++        DataOutputStream(bytes).apply {
++            writeShort(id)
++            writeShort(0x0100) // рекурсия
++            writeShort(1); writeShort(0); writeShort(0); writeShort(0)
++            name.trimEnd('.').split('.').forEach { writeByte(it.length); writeBytes(it) }
++            writeByte(0)
++            writeShort(1) // A
++            writeShort(1) // IN
++        }
++        return bytes.toByteArray()
++    }
++
++    fun parse(query: ByteArray, response: ByteArray): Answer {
++        fun u8(i: Int) = response[i].toInt() and 0xff
++        fun u16(i: Int) = (u8(i) shl 8) or u8(i + 1)
++        try {
++            if (response[0] != query[0] || response[1] != query[1] || u8(2) and 0x80 == 0) {
++                throw IOException("DNS: чужой ответ")
++            }
++            var pos = 12
++            fun skipName() {
++                while (true) {
++                    val len = u8(pos)
++                    if (len and 0xc0 == 0xc0) { pos += 2; return }
++                    pos += len + 1
++                    if (len == 0) return
++                }
++            }
++            repeat(u16(4)) { skipName(); pos += 4 }
++            val addresses = mutableListOf<InetAddress>()
++            repeat(u16(6)) {
++                skipName()
++                val type = u16(pos)
++                val length = u16(pos + 8)
++                pos += 10
++                if (type == 1 && length == 4) {
++                    addresses += InetAddress.getByAddress(response.copyOfRange(pos, pos + 4))
++                }
++                pos += length
++            }
++            return Answer(u8(3) and 0x0f, addresses)
++        } catch (e: IndexOutOfBoundsException) {
++            throw IOException("DNS: повреждённый ответ", e)
++        }
++    }
++}
++
++/** Описание резолвера. [ip] задан явно: его не нужно резолвить тем же DNS. */
++data class Resolver(
++    val id: String,
++    val protocol: Protocol,
++    val ip: String,
++    val tlsName: String = "",
++    val path: String = "/dns-query",
++) {
++    enum class Protocol { UDP, DOT, DOH }
++
++    val encrypted: Boolean get() = protocol != Protocol.UDP
++
++    companion object {
++        private fun doh(id: String, ip: String, name: String) =
++            Resolver("$id-doh", Protocol.DOH, ip, name)
++
++        private fun dot(id: String, ip: String, name: String) =
++            Resolver("$id-dot", Protocol.DOT, ip, name)
++
++        val PUBLIC: List<Resolver> = listOf(
++            doh("cloudflare", "1.1.1.1", "cloudflare-dns.com"),
++            doh("cloudflare2", "1.0.0.1", "cloudflare-dns.com"),
++            doh("google", "8.8.8.8", "dns.google"),
++            doh("google2", "8.8.4.4", "dns.google"),
++            doh("quad9", "9.9.9.9", "dns.quad9.net"),
++            doh("adguard", "94.140.14.14", "dns.adguard-dns.com"),
++            doh("opendns", "208.67.222.222", "doh.opendns.com"),
++            dot("google2", "8.8.4.4", "dns.google"),
++            dot("quad9", "9.9.9.9", "dns.quad9.net"),
++            dot("adguard", "94.140.14.14", "dns.adguard-dns.com"),
++            Resolver("cloudflare-udp", Protocol.UDP, "1.1.1.1"),
++            Resolver("google-udp", Protocol.UDP, "8.8.8.8"),
++            Resolver("quad9-udp", Protocol.UDP, "9.9.9.9"),
++            Resolver("adguard-udp", Protocol.UDP, "94.140.14.14"),
++        )
++    }
++}
++
++/** Клиент одного резолвера. TLS-соединения переиспользуются. Порты меняются только в тестах. */
++class DnsUpstream(
++    val resolver: Resolver,
++    @Volatile var dialer: Dialer = Dialer.Direct,
++    private val timeoutMs: Int = 3_000,
++    private val port: Int = when (resolver.protocol) {
++        Resolver.Protocol.UDP -> 53
++        Resolver.Protocol.DOT -> 853
++        Resolver.Protocol.DOH -> 443
++    },
++    private val tlsFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
++) : Closeable {
++    private val idle = ConcurrentLinkedQueue<SSLSocket>()
++
++    suspend fun exchange(query: ByteArray): ByteArray =
++        withContext(Dispatchers.IO) { exchangeBlocking(query) }
++
++    fun exchangeBlocking(query: ByteArray): ByteArray {
++        if (resolver.protocol == Resolver.Protocol.UDP) return udp(query)
++        // Простаивавшее соединение сервер мог закрыть: тогда пробуем новое
++        idle.poll()?.let { pooled ->
++            try {
++                return overTls(pooled, query)
++            } catch (_: IOException) {
++            }
++        }
++        return overTls(connect(), query)
++    }
++
++    private fun udp(query: ByteArray): ByteArray = DatagramSocket().use { socket ->
++        socket.soTimeout = timeoutMs
++        socket.connect(InetSocketAddress(InetAddress.getByName(resolver.ip), port))
++        socket.send(DatagramPacket(query, query.size))
++        val packet = DatagramPacket(ByteArray(4096), 4096)
++        socket.receive(packet)
++        packet.data.copyOf(packet.length)
++    }
++
++    private fun connect(): SSLSocket {
++        val raw = Socket()
++        try {
++            dialer.dial(InetSocketAddress(InetAddress.getByName(resolver.ip), port), timeoutMs, raw)
++            return tlsHandshake(tlsFactory, raw, resolver.tlsName, port)
++        } catch (e: IOException) {
++            raw.close()
++            throw e
++        }
++    }
++
++    private fun overTls(socket: SSLSocket, query: ByteArray): ByteArray {
++        var ok = false
++        try {
++            val response =
++                if (resolver.protocol == Resolver.Protocol.DOT) dot(socket, query)
++                else doh(socket, query)
++            ok = true
++            return response
++        } finally {
++            if (ok && !socket.isClosed && idle.size < 4) idle.add(socket) else socket.close()
++        }
++    }
++
++    private fun dot(socket: SSLSocket, query: ByteArray): ByteArray {
++        val framed = byteArrayOf((query.size shr 8).toByte(), query.size.toByte()) + query
++        socket.outputStream.write(framed)
++        val input = DataInputStream(socket.inputStream)
++        return ByteArray(input.readUnsignedShort()).also { input.readFully(it) }
++    }
++
++    private fun doh(socket: SSLSocket, query: ByteArray): ByteArray {
++        val head = "POST ${resolver.path} HTTP/1.1\r\nHost: ${resolver.tlsName}\r\n" +
++            "Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n" +
++            "Content-Length: ${query.size}\r\n\r\n"
++        socket.outputStream.write(head.toByteArray() + query)
++
++        val input = socket.inputStream
++        val status = readLine(input)
++        if (status.split(' ').getOrNull(1) != "200") throw IOException("DoH: $status")
++        var length = -1
++        var chunked = false
++        var close = false
++        while (true) {
++            val line = readLine(input).lowercase()
++            if (line.isEmpty()) break
++            val value = line.substringAfter(':').trim()
++            when (line.substringBefore(':')) {
++                "content-length" -> length = value.toIntOrNull() ?: -1
++                "transfer-encoding" -> chunked = "chunked" in value
++                "connection" -> close = value == "close"
++            }
++        }
++        val data = DataInputStream(input)
++        val body = if (chunked) {
++            val out = ByteArrayOutputStream()
++            while (true) {
++                val size = readLine(input).substringBefore(';').trim().toIntOrNull(16)
++                    ?: throw IOException("DoH: chunk")
++                if (size == 0) { readLine(input); break }
++                if (size < 0 || out.size() + size > 65_535) throw IOException("DoH: chunk")
++                out.write(ByteArray(size).also { data.readFully(it) })
++                readLine(input)
++            }
++            out.toByteArray()
++        } else {
++            if (length !in 0..65_535) throw IOException("DoH: Content-Length")
++            ByteArray(length).also { data.readFully(it) }
++        }
++        if (close) socket.close()
++        return body
++    }
++
++    private fun readLine(input: InputStream): String {
++        val line = StringBuilder()
++        while (true) {
++            val c = input.read()
++            if (c < 0) throw IOException("DoH: соединение закрыто")
++            if (c == '\n'.code) return line.toString().trimEnd('\r')
++            if (line.length > 8192) throw IOException("DoH: слишком длинная строка")
++            line.append(c.toChar())
++        }
++    }
++
++    override fun close() {
++        while (true) (idle.poll() ?: return).close()
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsRelay.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsRelay.kt
+new file mode 100644
+index 0000000..07c92ef
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsRelay.kt
+@@ -0,0 +1,206 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import java.io.Closeable
++import java.io.DataInputStream
++import java.io.IOException
++import java.io.InputStream
++import java.io.OutputStream
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.ServerSocket
++import java.net.Socket
++import java.net.SocketAddress
++import java.util.Collections
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executors
++import java.util.concurrent.RejectedExecutionException
++import java.util.concurrent.atomic.AtomicReference
++
++/**
++ * SOCKS5 между hev-socks5-tunnel и ciadpi. VpnService умеет задать только IP DNS-сервера,
++ * поэтому мы выдаём системе виртуальный адрес и отвечаем на запросы сами (DoH/DoT/UDP).
++ * Остальной трафик уходит в ciadpi.
++ */
++class DnsRelay(
++    @Volatile var upstreamPort: Int,
++    @Volatile var dns: DnsUpstream,
++    private val virtualDns: InetAddress = InetAddress.getByName(VIRTUAL_DNS),
++    /** Без QUIC приложения переходят на TCP, где работает десинхронизация. */
++    @Volatile var dropQuic: Boolean = true,
++) : Closeable {
++    private val loopback = InetAddress.getByName("127.0.0.1")
++    private val server = ServerSocket(0, 256, loopback)
++    private val pool = Executors.newCachedThreadPool()
++    private val open: MutableSet<Closeable> = Collections.newSetFromMap(ConcurrentHashMap())
++
++    val port: Int get() = server.localPort
++
++    fun start(): DnsRelay {
++        spawn {
++            while (!server.isClosed) {
++                val client = server.accept()
++                spawn { track(client) { serve(client) } }
++            }
++        }
++        return this
++    }
++
++    private fun serve(client: Socket) {
++        val input = DataInputStream(client.getInputStream())
++        val out = client.getOutputStream()
++        if (input.readUnsignedByte() != 5) return
++        input.readFully(ByteArray(input.readUnsignedByte()))
++        out.write(byteArrayOf(5, 0))
++        input.readUnsignedByte()
++        val command = input.readUnsignedByte()
++        input.readUnsignedByte()
++        val target = Socks5.readAddress(input)
++        when {
++            command == Socks5.UDP_ASSOCIATE -> associate(client, input, out)
++            command != Socks5.CONNECT -> reply(out, 7)
++            target.ip == virtualDns ->
++                if (target.port == 53) { reply(out, 0); dnsOverTcp(input, out) }
++                else reply(out, 5) // Private DNS получает отказ и возвращается на порт 53
++            else -> connect(client, out, target.toSocketAddress())
++        }
++    }
++
++    private fun reply(out: OutputStream, status: Int, port: Int = 0) {
++        out.write(byteArrayOf(5, status.toByte(), 0) + Socks5.encode(loopback, port))
++    }
++
++    private fun dnsOverTcp(input: DataInputStream, out: OutputStream) {
++        while (true) {
++            val query = ByteArray(input.readUnsignedShort()).also { input.readFully(it) }
++            val answer = dns.exchangeBlocking(query)
++            out.write(byteArrayOf((answer.size shr 8).toByte(), answer.size.toByte()) + answer)
++        }
++    }
++
++    private fun connect(client: Socket, out: OutputStream, target: InetSocketAddress) {
++        val remote = Socket()
++        track(remote) {
++            try {
++                Dialer.socks(upstreamPort).dial(target, 10_000, remote)
++            } catch (e: IOException) {
++                reply(out, 1)
++                return@track
++            }
++            remote.soTimeout = 0
++            reply(out, 0)
++            val upload = pool.submit {
++                pipe(client.getInputStream(), remote.getOutputStream()) { remote.shutdownOutput() }
++            }
++            pipe(remote.getInputStream(), out) { client.shutdownOutput() }
++            upload.get() // ждём и встречное направление
++        }
++    }
++
++    private fun pipe(input: InputStream, out: OutputStream, onEof: () -> Unit) {
++        try {
++            val buffer = ByteArray(16 * 1024)
++            while (true) {
++                val n = input.read(buffer)
++                if (n < 0) break
++                out.write(buffer, 0, n)
++            }
++        } catch (_: IOException) {
++        } finally {
++            runCatching(onEof)
++        }
++    }
++
++    private fun associate(control: Socket, controlInput: DataInputStream, out: OutputStream) {
++        val local = DatagramSocket(InetSocketAddress(loopback, 0))
++        val upstream = DatagramSocket(InetSocketAddress(loopback, 0))
++        val upstreamControl = Socket()
++        track(local) { track(upstream) { track(upstreamControl) {
++            upstreamControl.connect(InetSocketAddress(loopback, upstreamPort), 2_000)
++            upstreamControl.soTimeout = 2_000
++            val bound = Socks5.request(
++                upstreamControl, Socks5.UDP_ASSOCIATE, InetSocketAddress("0.0.0.0", 0)
++            )
++            upstreamControl.soTimeout = 0
++            upstream.connect(InetSocketAddress(loopback, bound.port))
++            reply(out, 0, local.localPort)
++
++            val peer = AtomicReference<SocketAddress>()
++            spawn {
++                val packet = DatagramPacket(ByteArray(65_535), 65_535)
++                while (!local.isClosed) {
++                    packet.length = packet.data.size
++                    local.receive(packet)
++                    peer.set(packet.socketAddress)
++                    handleDatagram(packet.data.copyOf(packet.length), packet.socketAddress, local, upstream)
++                }
++            }
++            spawn {
++                val packet = DatagramPacket(ByteArray(65_535), 65_535)
++                while (!upstream.isClosed) {
++                    packet.length = packet.data.size
++                    upstream.receive(packet)
++                    peer.get()?.let { local.send(DatagramPacket(packet.data, packet.length, it)) }
++                }
++            }
++            // Ассоциация живёт, пока открыто управляющее TCP-соединение
++            while (controlInput.read() >= 0) Unit
++        } } }
++    }
++
++    private fun handleDatagram(
++        data: ByteArray,
++        from: SocketAddress,
++        local: DatagramSocket,
++        upstream: DatagramSocket,
++    ) {
++        if (data.size < 10 || data[2].toInt() != 0) return // фрагменты не поддерживаются
++        val stream = DataInputStream(data.inputStream(3, data.size - 3))
++        val target = Socks5.readAddress(stream)
++        val payloadStart = data.size - stream.available()
++        when {
++            target.ip == virtualDns && target.port == 53 -> spawn {
++                val header = data.copyOf(payloadStart)
++                val answer = header + dns.exchangeBlocking(data.copyOfRange(payloadStart, data.size))
++                local.send(DatagramPacket(answer, answer.size, from))
++            }
++            target.ip == virtualDns || (dropQuic && target.port == 443) -> Unit
++            else -> upstream.send(DatagramPacket(data, data.size))
++        }
++    }
++
++    private fun track(resource: Closeable, block: () -> Unit) {
++        open.add(resource)
++        try {
++            if (!server.isClosed) block()
++        } finally {
++            open.remove(resource)
++            runCatching { resource.close() }
++        }
++    }
++
++    private fun spawn(block: () -> Unit) {
++        try {
++            pool.execute {
++                try {
++                    block()
++                } catch (_: IOException) {
++                    // обрыв соединения для прокси штатная ситуация
++                } catch (_: InterruptedException) {
++                }
++            }
++        } catch (_: RejectedExecutionException) {
++        }
++    }
++
++    override fun close() {
++        runCatching { server.close() }
++        open.toList().forEach { runCatching { it.close() } }
++        pool.shutdownNow()
++    }
++
++    companion object {
++        const val VIRTUAL_DNS = "10.10.10.11"
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsSelector.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsSelector.kt
+new file mode 100644
+index 0000000..d9b99fb
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/DnsSelector.kt
+@@ -0,0 +1,150 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import java.net.UnknownHostException
++import java.security.cert.CertificateException
++import javax.net.ssl.SSLException
++import javax.net.ssl.SSLPeerUnverifiedException
++import javax.net.ssl.SSLSocketFactory
++
++/** Принадлежит ли IP домену: судим по сертификату, а не по совпадению адресов (CDN). */
++enum class IpCheck { GENUINE, FORGED, UNKNOWN }
++
++class DnsHealth(
++    val spoofedDomains: List<String>,
++    val failedDomains: List<String>,
++    /** Ответ пришёл с адреса, где DNS-сервера нет: UDP/53 перехватывается. */
++    val udpIntercepted: Boolean,
++) {
++    val healthy: Boolean
++        get() = spoofedDomains.isEmpty() && failedDomains.isEmpty() && !udpIntercepted
++}
++
++data class ResolverScore(val resolver: Resolver, val correct: Int, val latencyMs: Long)
++
++class DnsSelector(
++    private val domains: List<String> =
++        listOf("www.youtube.com", "discord.com", "rutracker.org", "x.com"),
++    private val control: String = "ya.ru",
++    private val verify: suspend (InetAddress, String) -> IpCheck = ::checkCertificate,
++    private val interceptionProbe: DnsUpstream? =
++        DnsUpstream(Resolver("probe", Resolver.Protocol.UDP, "192.0.2.1"), timeoutMs = 1_500),
++) {
++    suspend fun diagnose(systemResolve: suspend (String) -> List<InetAddress>): DnsHealth =
++        coroutineScope {
++            val checks = (domains + control).map { domain ->
++                async {
++                    val ips = try {
++                        withTimeoutOrNull(5_000) { systemResolve(domain) }.orEmpty()
++                    } catch (e: UnknownHostException) {
++                        emptyList()
++                    }
++                    domain to when {
++                        ips.isEmpty() -> null
++                        ips.any(::isBogus) -> IpCheck.FORGED
++                        else -> verify(ips.first(), domain)
++                    }
++                }
++            }
++            val intercepted = async {
++                interceptionProbe?.let { probe ->
++                    try {
++                        val q = DnsCodec.query(control)
++                        DnsCodec.parse(q, probe.exchange(q))
++                        true
++                    } catch (e: IOException) {
++                        false
++                    }
++                } ?: false
++            }
++            val results = checks.awaitAll()
++            DnsHealth(
++                spoofedDomains = results.filter { it.second == IpCheck.FORGED }.map { it.first },
++                failedDomains = results.filter { it.second == null }.map { it.first },
++                udpIntercepted = intercepted.await(),
++            )
++        }
++
++    /**
++     * Ранжирует резолверы: сначала верные ответы, затем шифрованные, затем скорость.
++     * [dialer] позволяет пустить DoH/DoT через ciadpi, если напрямую они заблокированы.
++     */
++    suspend fun rank(
++        candidates: List<Resolver> = Resolver.PUBLIC,
++        dialer: Dialer = Dialer.Direct,
++        factory: (Resolver, Dialer) -> DnsUpstream = { r, d -> DnsUpstream(r, d) },
++    ): List<ResolverScore> = coroutineScope {
++        candidates
++            .map { async { measure(factory(it, dialer)) } }
++            .awaitAll()
++            .filter { it.correct > 0 }
++            .sortedWith(
++                compareByDescending<ResolverScore> { it.correct }
++                    .thenByDescending { it.resolver.encrypted }
++                    .thenBy { it.latencyMs }
++            )
++    }
++
++    private suspend fun measure(upstream: DnsUpstream): ResolverScore = upstream.use {
++        var correct = 0
++        val latencies = mutableListOf<Long>()
++        var failures = 0
++        for (domain in domains + control) {
++            if (failures >= 2) break // мёртвый резолвер не должен тормозить подбор
++            try {
++                val query = DnsCodec.query(domain)
++                val start = System.nanoTime()
++                val answer = DnsCodec.parse(query, upstream.exchange(query))
++                latencies += (System.nanoTime() - start) / 1_000_000
++                val ip = answer.addresses.firstOrNull() ?: continue
++                if (!isBogus(ip) && verify(ip, domain) != IpCheck.FORGED) correct++
++            } catch (e: IOException) {
++                failures++
++            }
++        }
++        latencies.sort()
++        ResolverScore(
++            upstream.resolver,
++            correct,
++            if (latencies.isEmpty()) Long.MAX_VALUE else latencies[latencies.size / 2],
++        )
++    }
++
++    companion object {
++        fun isBogus(ip: InetAddress): Boolean {
++            val b = ip.address.map { it.toInt() and 0xff }
++            val cgnat = b.size == 4 && b[0] == 100 && b[1] in 64..127
++            return ip.isAnyLocalAddress || ip.isLoopbackAddress || ip.isSiteLocalAddress ||
++                ip.isLinkLocalAddress || ip.isMulticastAddress || cgnat
++        }
++
++        suspend fun checkCertificate(ip: InetAddress, host: String): IpCheck =
++            withContext(Dispatchers.IO) {
++                val raw = Socket()
++                try {
++                    Dialer.Direct.dial(InetSocketAddress(ip, 443), 2_500, raw)
++                    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
++                    tlsHandshake(factory, raw, host, 443).close()
++                    IpCheck.GENUINE
++                } catch (e: SSLException) {
++                    // RST или обрыв от DPI не доказывает подмену, чужой сертификат доказывает
++                    val badCert = e is SSLPeerUnverifiedException ||
++                        generateSequence<Throwable>(e) { it.cause }.any { it is CertificateException }
++                    if (badCert) IpCheck.FORGED else IpCheck.UNKNOWN
++                } catch (e: IOException) {
++                    IpCheck.UNKNOWN
++                } finally {
++                    raw.close()
++                }
++            }
++    }
++}
+diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Net.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Net.kt
+new file mode 100644
+index 0000000..3bd5a01
+--- /dev/null
++++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Net.kt
+@@ -0,0 +1,86 @@
++package io.github.dovecoteescapee.byedpi.smart.core
++
++import java.io.DataInputStream
++import java.io.IOException
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.Socket
++import javax.net.ssl.SNIHostName
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++
++/** Открывает TCP-соединение: напрямую или через локальный SOCKS5. */
++fun interface Dialer {
++    fun dial(target: InetSocketAddress, timeoutMs: Int, socket: Socket)
++
++    companion object {
++        val Direct = Dialer { target, timeoutMs, socket ->
++            socket.connect(target, timeoutMs)
++            socket.soTimeout = timeoutMs
++        }
++
++        fun socks(port: Int) = Dialer { target, timeoutMs, socket ->
++            socket.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
++            socket.soTimeout = timeoutMs
++            Socks5.request(socket, Socks5.CONNECT, target)
++        }
++    }
++}
++
++object Socks5 {
++    const val CONNECT = 1
++    const val UDP_ASSOCIATE = 3
++
++    class Address(val host: String?, val ip: InetAddress?, val port: Int) {
++        fun toSocketAddress() = InetSocketAddress(ip ?: InetAddress.getByName(host), port)
++    }
++
++    /** Приветствие и запрос без авторизации. Возвращает BND.ADDR/BND.PORT. */
++    fun request(socket: Socket, command: Int, target: InetSocketAddress): Address {
++        val out = socket.getOutputStream()
++        val input = DataInputStream(socket.getInputStream())
++        out.write(byteArrayOf(5, 1, 0))
++        if (input.readUnsignedByte() != 5 || input.readUnsignedByte() != 0) {
++            throw IOException("SOCKS5: метод авторизации отклонён")
++        }
++        out.write(byteArrayOf(5, command.toByte(), 0) + encode(target.address, target.port))
++        input.readUnsignedByte()
++        val status = input.readUnsignedByte()
++        input.readUnsignedByte()
++        if (status != 0) throw IOException("SOCKS5: ошибка $status")
++        return readAddress(input)
++    }
++
++    fun encode(ip: InetAddress, port: Int): ByteArray {
++        val raw = ip.address
++        val type: Byte = if (raw.size == 4) 1 else 4
++        return byteArrayOf(type) + raw + byteArrayOf((port shr 8).toByte(), port.toByte())
++    }
++
++    fun readAddress(input: DataInputStream): Address {
++        var host: String? = null
++        var ip: InetAddress? = null
++        when (val type = input.readUnsignedByte()) {
++            1, 4 -> ip = InetAddress.getByAddress(
++                ByteArray(if (type == 1) 4 else 16).also { input.readFully(it) }
++            )
++            3 -> host = String(
++                ByteArray(input.readUnsignedByte()).also { input.readFully(it) },
++                Charsets.US_ASCII,
++            )
++            else -> throw IOException("SOCKS5: тип адреса $type")
++        }
++        return Address(host, ip, input.readUnsignedShort())
++    }
++}
++
++/** TLS поверх готового сокета: SNI и проверка имени в сертификате обязательны. */
++fun tlsHandshake(factory: SSLSocketFactory, raw: Socket, host: String, port: Int): SSLSocket {
++    val tls = factory.createSocket(raw, host, port, true) as SSLSocket
++    tls.sslParameters = tls.sslParameters.apply {
++        serverNames = listOf(SNIHostName(host))
++        endpointIdentificationAlgorithm = "HTTPS"
++    }
++    tls.startHandshake()
++    return tls
++}
+diff --git a/app/src/main/res/layout/activity_main.xml b/app/src/main/res/layout/activity_main.xml
+index 0717a1e..324acd4 100644
+--- a/app/src/main/res/layout/activity_main.xml
++++ b/app/src/main/res/layout/activity_main.xml
+@@ -38,4 +38,31 @@
+         android:layout_centerHorizontal="true"
+         tools:text="127.0.0.1:1080" />
+ 
++    <com.google.android.material.progressindicator.LinearProgressIndicator
++        android:id="@+id/smart_progress"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_below="@+id/proxy_address"
++        android:layout_margin="16dp"
++        android:visibility="gone" />
++
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/reprobe_button"
++        style="@style/Widget.MaterialComponents.Button.TextButton"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:layout_below="@+id/smart_progress"
++        android:layout_centerHorizontal="true"
++        android:text="@string/smart_reprobe"
++        android:visibility="gone" />
++
++    <com.google.android.material.textview.MaterialTextView
++        android:id="@+id/smart_log"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_below="@+id/reprobe_button"
++        android:layout_marginHorizontal="16dp"
++        android:fontFamily="monospace"
++        android:textSize="12sp" />
++
+ </RelativeLayout>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index dc26369..667502a 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -72,4 +72,5 @@
+     <string name="desync_https_category">HTTPS</string>
+     <string name="byedpi_protocols_category">Protocols</string>
+     <string name="byedpi_protocols_hint">Uncheck all to desync all traffic</string>
++    <string name="smart_reprobe">Переподбор</string>
+ </resources>
