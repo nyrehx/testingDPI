@@ -1,0 +1,42 @@
+name: build-apk
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: me
+
+      - name: Исходники и патч
+        run: |
+          git clone https://github.com/dovecoteescapee/ByeDPIAndroid src
+          cd src
+          git checkout 43db0955de687d43f9473374dc7c5548eaa55359
+          git submodule update --init --recursive
+          git apply --exclude='.github/*' ../me/smartconnect.patch
+          git clone --depth 1 --branch v0.17.3 https://github.com/hufrea/byedpi app/src/main/cpp/byedpi-bin
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: NDK и CMake
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;25.1.8937393" "cmake;3.22.1" > /dev/null
+
+      - name: Сборка
+        working-directory: src
+        run: bash ./gradlew assembleDebug --stacktrace
+
+      - name: Проверка, что ciadpi попал в APK
+        working-directory: src
+        run: unzip -l app/build/outputs/apk/debug/*.apk | grep 'lib/arm64-v8a/libciadpi.so'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ByeDPI-Smart-apk
+          path: src/app/build/outputs/apk/debug/*.apk
