@@ -256,7 +256,7 @@ index dee3304..0232eca 100644
 +    PREFIX "lib" SUFFIX ".so"
 +    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY})
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
-index 45584a6..e7fc468 100644
+index 45584a6..40a509f 100644
 --- a/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/activities/MainActivity.kt
 @@ -7,22 +7,36 @@ import android.content.Context
@@ -326,7 +326,7 @@ index 45584a6..e7fc468 100644
  
          val intentFilter = IntentFilter().apply {
              addAction(STARTED_BROADCAST)
-@@ -139,72 +165,129 @@ class MainActivity : AppCompatActivity() {
+@@ -139,72 +165,134 @@ class MainActivity : AppCompatActivity() {
              registerReceiver(receiver, intentFilter)
          }
  
@@ -439,6 +439,10 @@ index 45584a6..e7fc468 100644
  
 -                logsRegister.launch(intent)
 -                true
++        view.nextVariant.setOnClickListener {
++            SmartVpnService.send(this, SmartVpnService.ACTION_NEXT)
++            dialog.dismiss()
++        }
 +        view.reprobe.setOnClickListener {
 +            SmartVpnService.send(this, SmartVpnService.ACTION_REPROBE)
 +            dialog.dismiss()
@@ -480,6 +484,7 @@ index 45584a6..e7fc468 100644
 +        val state = SmartState.state.value
 +        val d = state.details
 +        view.reprobe.isEnabled = state.phase == SmartUiState.Phase.Connected
++        view.nextVariant.isEnabled = state.phase == SmartUiState.Phase.Connected
 +        view.inspector.setText(
 +            if (privacy.revealed) R.string.inspector_hide else R.string.inspector_show
 +        )
@@ -498,7 +503,7 @@ index 45584a6..e7fc468 100644
      }
  
      private fun start() {
-@@ -226,46 +309,54 @@ class MainActivity : AppCompatActivity() {
+@@ -226,46 +314,54 @@ class MainActivity : AppCompatActivity() {
          ServiceManager.stop(this)
      }
  
@@ -724,10 +729,10 @@ index 696f0b5..33bbc48 100644
                  Log.i(TAG, "Stopping VPN")
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
 new file mode 100644
-index 0000000..d34699a
+index 0000000..2804ebb
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/services/SmartVpnService.kt
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,280 @@
 +package io.github.dovecoteescapee.byedpi.services
 +
 +import android.app.PendingIntent
@@ -753,6 +758,7 @@ index 0000000..d34699a
 +import kotlinx.coroutines.Job
 +import kotlinx.coroutines.NonCancellable
 +import kotlinx.coroutines.cancelAndJoin
++import kotlinx.coroutines.channels.Channel
 +import kotlinx.coroutines.coroutineScope
 +import kotlinx.coroutines.delay
 +import kotlinx.coroutines.flow.collectLatest
@@ -760,12 +766,14 @@ index 0000000..d34699a
 +import kotlinx.coroutines.sync.Mutex
 +import kotlinx.coroutines.sync.withLock
 +import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
 +import java.io.File
 +
 +class SmartVpnService : LifecycleVpnService() {
 +    private lateinit var connector: SmartConnector
 +    private var session: Job? = null
 +    private val commands = Mutex()
++    private val nextRequests = Channel<Unit>(Channel.CONFLATED)
 +    private var tunFd: ParcelFileDescriptor? = null
 +
 +    override fun onCreate() {
@@ -783,6 +791,11 @@ index 0000000..d34699a
 +        }
 +        // Подбор долгий, а startForeground нужно вызвать сразу
 +        foreground()
++        // Смена варианта не перезапускает туннель: запрос разберёт watch()
++        if (action == ACTION_NEXT && session?.isActive == true) {
++            nextRequests.trySend(Unit)
++            return START_STICKY
++        }
 +        lifecycleScope.launch {
 +            commands.withLock {
 +                session?.cancelAndJoin()
@@ -837,6 +850,8 @@ index 0000000..d34699a
 +
 +    private suspend fun connect(engine: SmartEngine, network: NetworkSnapshot, force: Boolean) {
 +        SmartState.phase(SmartUiState.Phase.Working, "Поиск маршрута")
++        // Ручной переподбор даёт забракованным стратегиям ещё один шанс
++        if (force) connector.profiles.clearRejected(network.id)
 +        SmartState.details { it.copy(network = network.label, localIp = network.localIp) }
 +        val cached = if (force) null else connector.profiles.load(network.id)
 +        if (cached != null) SmartState.log("Сохранённый профиль: ${cached.args.ifEmpty { "без обхода" }}")
@@ -869,7 +884,12 @@ index 0000000..d34699a
 +        var failures = 0
 +        var lastReprobe = 0L
 +        while (true) {
-+            delay(CHECK_INTERVAL_MS)
++            val asked = withTimeoutOrNull(CHECK_INTERVAL_MS) { nextRequests.receive() } != null
++            if (asked) {
++                switchStrategy(engine, network)
++                failures = 0
++                continue
++            }
 +            engine.restartIfDead()
 +            val latency = engine.health()
 +            if (latency != null) SmartState.latency(latency)
@@ -881,6 +901,19 @@ index 0000000..d34699a
 +                reprobe(engine, network)
 +                failures = 0
 +            }
++        }
++    }
++
++    private suspend fun switchStrategy(engine: SmartEngine, network: NetworkSnapshot) {
++        val current = engine.profile ?: return
++        SmartState.phase(SmartUiState.Phase.Working, "Поиск маршрута")
++        val next = connector.nextAlternative(network, current)
++        if (next == null) {
++            reprobe(engine, network)
++        } else {
++            engine.apply(next)
++            SmartState.log("Выбран другой вариант")
++            connected()
 +        }
 +    }
 +
@@ -971,6 +1004,7 @@ index 0000000..d34699a
 +        private const val ID = 3
 +        private const val CHECK_INTERVAL_MS = 5 * 60_000L
 +        private const val REPROBE_PAUSE_MS = 60 * 60_000L
++        const val ACTION_NEXT = "io.github.dovecoteescapee.byedpi.NEXT"
 +        const val ACTION_REPROBE = "io.github.dovecoteescapee.byedpi.REPROBE"
 +
 +        fun send(context: Context, action: String) {
@@ -1102,10 +1136,10 @@ index 0000000..3935625
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
 new file mode 100644
-index 0000000..d971cf6
+index 0000000..f627758
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartConnector.kt
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,184 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
@@ -1133,9 +1167,14 @@ index 0000000..d971cf6
 +    fun prober(dns: DnsUpstream) = FastAutoProber(launcher, resolve = { host -> resolve(dns, host) })
 +
 +    suspend fun discover(network: NetworkSnapshot): Profile {
++        val rejected = profiles.rejected(network.id)
 +        val list = withContext(Dispatchers.IO) {
++            val loaded = strategies.load()
 +            Heuristics.order(
-+                strategies.load(),
++                loaded.filterNot { it.args in rejected }.ifEmpty {
++                    profiles.clearRejected(network.id) // забраковано всё: начинаем заново
++                    loaded
++                },
 +                stats.load(network.provider),
 +                stats.load(StrategyStats.GLOBAL),
 +            )
@@ -1195,8 +1234,32 @@ index 0000000..d971cf6
 +            ProbeOutcome.NothingWorks -> throw SmartFailure("Ни одна стратегия не сработала")
 +        }
 +        val latency = (outcome as? ProbeOutcome.Found)?.best?.medianTtfbMs ?: 0
-+        return Profile(args, resolver, dnsProxyPort != null, System.currentTimeMillis(), latency)
++        val alternatives = (outcome as? ProbeOutcome.Found)
++            ?.ranking?.drop(1)?.map { it.strategy.args }.orEmpty()
++        return Profile(
++            args, resolver, dnsProxyPort != null, System.currentTimeMillis(), latency, alternatives,
++        )
 +            .also { profiles.save(network.id, it) }
++    }
++
++    /** Пользователь говорит, что стратегия не годится: берём следующую или null. */
++    suspend fun nextAlternative(network: NetworkSnapshot, current: Profile): Profile? {
++        profiles.reject(network.id, current.args)
++        withContext(Dispatchers.IO) {
++            strategies.load().firstOrNull { it.args == current.args }
++                ?.let { stats.record(network.provider, mapOf(it.id to false)) }
++        }
++        val next = current.alternatives.firstOrNull()
++        if (next == null) {
++            profiles.remove(network.id)
++            return null
++        }
++        return current.copy(
++            args = next,
++            alternatives = current.alternatives.drop(1),
++            latencyMs = 0,
++            savedAt = System.currentTimeMillis(),
++        ).also { profiles.save(network.id, it) }
 +    }
 +
 +    /** Что именно открылось у победителя: по этим строкам видно, чего не хватает. */
@@ -1263,10 +1326,10 @@ index 0000000..d971cf6
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
 new file mode 100644
-index 0000000..b9a5edb
+index 0000000..aff088a
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/SmartEngine.kt
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,70 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import io.github.dovecoteescapee.byedpi.smart.core.*
@@ -1281,7 +1344,8 @@ index 0000000..b9a5edb
 +    private var proxy: CiadpiProcess? = null
 +    private var relay: DnsRelay? = null
 +    private var dns: DnsUpstream? = null
-+    private var profile: Profile? = null
++    var profile: Profile? = null
++        private set
 +
 +    val relayPort: Int get() = checkNotNull(relay).port
 +
@@ -1391,15 +1455,16 @@ index 0000000..93434e7
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
 new file mode 100644
-index 0000000..dc1d874
+index 0000000..f68c104
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/Stores.kt
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,139 @@
 +package io.github.dovecoteescapee.byedpi.smart
 +
 +import android.content.Context
 +import io.github.dovecoteescapee.byedpi.smart.core.Resolver
 +import io.github.dovecoteescapee.byedpi.smart.core.Strategy
++import org.json.JSONArray
 +import org.json.JSONException
 +import org.json.JSONObject
 +import java.io.File
@@ -1412,6 +1477,8 @@ index 0000000..dc1d874
 +    val dnsViaProxy: Boolean,
 +    val savedAt: Long,
 +    val latencyMs: Long = 0,
++    /** Следующие по рейтингу стратегии: на случай, если выбранная не устроит. */
++    val alternatives: List<String> = emptyList(),
 +)
 +
 +class ProfileStore(context: Context) {
@@ -1434,6 +1501,9 @@ index 0000000..dc1d874
 +                json.getBoolean("dnsViaProxy"),
 +                json.getLong("savedAt"),
 +                json.optLong("latencyMs"),
++                json.optJSONArray("alternatives")
++                    ?.let { a -> (0 until a.length()).map { a.getString(it) } }
++                    .orEmpty(),
 +            ).takeIf { System.currentTimeMillis() - it.savedAt < MAX_AGE_MS }
 +        } catch (e: JSONException) {
 +            null
@@ -1451,10 +1521,20 @@ index 0000000..dc1d874
 +            .put("args", profile.args).put("resolver", resolver)
 +            .put("dnsViaProxy", profile.dnsViaProxy).put("savedAt", profile.savedAt)
 +            .put("latencyMs", profile.latencyMs)
++            .put("alternatives", JSONArray(profile.alternatives))
 +        prefs.edit().putString(networkId, json.toString()).apply()
 +    }
 +
 +    fun remove(networkId: String) = prefs.edit().remove(networkId).apply()
++
++    /** Стратегии, которые пользователь забраковал в этой сети. */
++    fun rejected(networkId: String): Set<String> =
++        prefs.getStringSet("rejected/$networkId", null).orEmpty().toSet()
++
++    fun reject(networkId: String, args: String) = prefs.edit()
++        .putStringSet("rejected/$networkId", rejected(networkId) + args).apply()
++
++    fun clearRejected(networkId: String) = prefs.edit().remove("rejected/$networkId").apply()
 +
 +    private companion object {
 +        const val MAX_AGE_MS = 14L * 24 * 60 * 60 * 1000
@@ -2295,10 +2375,10 @@ index 0000000..d9b99fb
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt
 new file mode 100644
-index 0000000..06168f5
+index 0000000..87c444b
 --- /dev/null
 +++ b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/FastAutoProber.kt
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,459 @@
 +package io.github.dovecoteescapee.byedpi.smart.core
 +
 +import kotlinx.coroutines.CompletableDeferred
@@ -2354,6 +2434,10 @@ index 0000000..06168f5
 +    val priorityRate: Double =
 +        results.filter { it.target.priority }
 +            .let { list -> if (list.isEmpty()) successRate else list.count { it.ok }.toDouble() / list.size }
++    /** Всё, кроме YouTube: учитывается только при равенстве по YouTube. */
++    val otherRate: Double =
++        results.filterNot { it.target.priority }
++            .let { list -> if (list.isEmpty()) 0.0 else list.count { it.ok }.toDouble() / list.size }
 +    val medianTtfbMs: Long =
 +        results.filter { it.ok }.map { it.ttfbMs }.sorted()
 +            .let { if (it.isEmpty()) Long.MAX_VALUE else it[it.size / 2] }
@@ -2412,6 +2496,7 @@ index 0000000..06168f5
 +    private val baseTimeoutMs: Int = 1_800,
 +    private val readTimeoutMs: Int = 3_000,
 +    private val enoughWinners: Int = 3,
++    private val findVideoNodes: Boolean = true,
 +    private val tlsFactory: SSLSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
 +) {
 +    /** Растёт на медленной сети, чтобы быстрый отсев не браковал рабочие стратегии. */
@@ -2422,7 +2507,9 @@ index 0000000..06168f5
 +        strategies: List<Strategy>,
 +        onEvent: (ProbeEvent) -> Unit = {},
 +    ): ProbeOutcome {
-+        val addresses = resolveAll(targets + control)
++        val nodes = if (findVideoNodes) videoNodes(strategies) else emptyList()
++        val all = targets + nodes
++        val addresses = resolveAll(all + control)
 +
 +        handshakeTimeoutMs = 4_000
 +        val controlResult = probe(control, addresses[control.host], Dialer.Direct)
@@ -2430,13 +2517,14 @@ index 0000000..06168f5
 +        handshakeTimeoutMs = (controlResult.handshakeMs * 4).toInt()
 +            .coerceIn(baseTimeoutMs, 3_500)
 +
-+        val baseline = probeAll(targets, addresses, Dialer.Direct)
++        // Несуществующие имена проверять нечем
++        val baseline = probeAll(all.filter { it.host in addresses }, addresses, Dialer.Direct)
 +        onEvent(ProbeEvent.Baseline(baseline + controlResult))
 +        val blocked = baseline.filterNot { it.ok }.map { it.target }
 +        if (blocked.isEmpty()) return ProbeOutcome.NotNeeded
 +
 +        // YouTube проверяем всегда: короткий прямой запрос может пройти, а видео нет
-+        val tested = targets.filter { it in blocked || (it.priority && it.host in addresses) }
++        val tested = all.filter { it in blocked || (it.priority && it.host in addresses) }
 +        val tally = Tally(tested)
 +        search(strategies, tested, addresses, tally, onEvent)
 +
@@ -2454,6 +2542,51 @@ index 0000000..06168f5
 +        }
 +        return if (checked.isEmpty()) ProbeOutcome.NothingWorks else found(checked)
 +    }
++
++    /**
++     * Видеосерверы, которые Google назначает именно этой сети. Если redirector напрямую
++     * закрыт, спрашиваем через первые стратегии списка.
++     */
++    private suspend fun videoNodes(strategies: List<Strategy>): List<Target> {
++        handshakeTimeoutMs = 3_500
++        val host = "redirector.googlevideo.com"
++        val ip = resolveAll(listOf(Target(host)))[host] ?: return emptyList()
++        var cluster = fetchCluster(host, ip, Dialer.Direct)
++        for (strategy in strategies.take(3)) {
++            if (cluster != null) break
++            cluster = try {
++                launcher.start(strategy.argList).use { fetchCluster(host, ip, Dialer.socks(it.port)) }
++            } catch (e: IOException) {
++                null
++            }
++        }
++        val name = cluster?.let(::nodeName) ?: return emptyList()
++        return (1..3).map { Target("rr$it---sn-$name.googlevideo.com", priority = true) }
++    }
++
++    private suspend fun fetchCluster(host: String, ip: InetAddress, dialer: Dialer): String? =
++        withContext(Dispatchers.IO) {
++            try {
++                Socket().use { socket ->
++                    dialer.dial(InetSocketAddress(ip, 443), handshakeTimeoutMs, socket)
++                    tlsHandshake(tlsFactory, socket, host, 443).use { tls ->
++                        tls.outputStream.write(
++                            "GET /report_mapping?di=no HTTP/1.0\r\nHost: $host\r\n\r\n".toByteArray()
++                        )
++                        val reply = ByteArray(4096)
++                        var total = 0
++                        while (total < reply.size) {
++                            val n = tls.inputStream.read(reply, total, reply.size - total)
++                            if (n < 0) break
++                            total += n
++                        }
++                        parseCluster(String(reply, 0, total, Charsets.US_ASCII))
++                    }
++                }
++            } catch (e: IOException) {
++                null
++            }
++        }
 +
 +    private fun found(scores: List<StrategyScore>): ProbeOutcome {
 +        val ranking = scores.sortedWith(RANKING)
@@ -2578,11 +2711,11 @@ index 0000000..06168f5
 +
 +    /** Фоновая проверка уже работающего прокси. Возвращает отклик в мс или null. */
 +    suspend fun health(socksPort: Int): Long? {
-+        val sample = targets.take(3)
++        val sample = targets.filter { it.priority }.take(4)
 +        handshakeTimeoutMs = 3_500
 +        val results = probeAll(sample, resolveAll(sample), Dialer.socks(socksPort))
 +        val ok = results.filter { it.ok }.map { it.ttfbMs }.sorted()
-+        return if (ok.size * 2 > results.size) ok[ok.size / 2] else null
++        return if (ok.size >= results.size - 1) ok[ok.size / 2] else null
 +    }
 +
 +    private suspend fun resolveAll(list: List<Target>): Map<String, InetAddress> =
@@ -2669,26 +2802,40 @@ index 0000000..06168f5
 +    }
 +
 +    companion object {
-+        private const val PASS_SHARE = 0.8
++        /** Победитель обязан открыть всё из YouTube, что в этой сети вообще открывается. */
++        private const val PASS_SHARE = 1.0
 +        private const val LEARNING = 12
 +
-+        private val RANKING = compareByDescending<StrategyScore> { it.priorityRate >= PASS_SHARE }
-+            .thenByDescending { it.priorityRate }
++        private val RANKING = compareByDescending<StrategyScore> { it.priorityRate }
++            .thenByDescending { it.otherRate }
 +            .thenBy { it.medianTtfbMs }
 +
 +        val DEFAULT_TARGETS = listOf(
 +            Target("www.youtube.com", minBytes = 65_536, priority = true),
 +            Target("i.ytimg.com", "/vi/jNQXAC9IVRw/hqdefault.jpg", minBytes = 8_192, priority = true),
 +            Target("youtubei.googleapis.com", "/generate_204", priority = true),
-+            // Серверы самого видео: DPI часто режет именно их
++            // Картинки каналов, аватарки и API плеера: без них страница грузится не целиком
++            Target("yt3.ggpht.com", priority = true),
++            Target("yt3.googleusercontent.com", priority = true),
++            Target("i9.ytimg.com", priority = true),
++            Target("jnn-pa.googleapis.com", priority = true),
 +            Target("redirector.googlevideo.com", "/generate_204", priority = true),
 +            Target("manifest.googlevideo.com", priority = true),
-+            Target("rr1---sn-gvnuxaxjvh-o8ge.googlevideo.com", priority = true),
-+            Target("rr4---sn-jvhnu5g-c35d.googlevideo.com", priority = true),
 +            Target("discord.com", minBytes = 65_536),
 +            Target("rutracker.org", "/forum/index.php", minBytes = 32_768),
 +            Target("x.com", minBytes = 16_384),
 +        )
++
++        fun parseCluster(reply: String): String? =
++            Regex("=>\\s*([a-z0-9-]+)").find(reply)?.groupValues?.get(1)
++
++        /** Имя кластера из report_mapping -> имя в адресе rrN---sn-…; замена символов. */
++        fun nodeName(cluster: String): String? {
++            val from = "uzpkfa50vqlgb61wrmhc72xsnid83ytoje94-"
++            val to = "0123456789abcdefghijklmnopqrstuvwxyz-"
++            return cluster.map { from.indexOf(it).takeIf { i -> i >= 0 } ?: return null }
++                .joinToString("") { to[it].toString() }
++        }
 +    }
 +}
 diff --git a/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Net.kt b/app/src/main/java/io/github/dovecoteescapee/byedpi/smart/core/Net.kt
@@ -3307,10 +3454,10 @@ index 0717a1e..391b599 100644
 +</LinearLayout>
 diff --git a/app/src/main/res/layout/sheet_menu.xml b/app/src/main/res/layout/sheet_menu.xml
 new file mode 100644
-index 0000000..5d50e82
+index 0000000..81b4b4b
 --- /dev/null
 +++ b/app/src/main/res/layout/sheet_menu.xml
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,87 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
 +    xmlns:app="http://schemas.android.com/apk/res-auto"
@@ -3327,6 +3474,15 @@ index 0000000..5d50e82
 +        <com.google.android.material.bottomsheet.BottomSheetDragHandleView
 +            android:layout_width="match_parent"
 +            android:layout_height="wrap_content" />
++
++        <com.google.android.material.button.MaterialButton
++            android:id="@+id/next_variant"
++            style="@style/Widget.Material3.Button.TonalButton.Icon"
++            android:layout_width="match_parent"
++            android:layout_height="56dp"
++            android:layout_marginBottom="8dp"
++            android:text="@string/youtube_next"
++            app:icon="@drawable/ic_refresh" />
 +
 +        <com.google.android.material.button.MaterialButton
 +            android:id="@+id/reprobe"
@@ -4949,7 +5105,7 @@ index ed74d8c..0000000
 -</resources>
 \ No newline at end of file
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index dc26369..6b8f70e 100644
+index dc26369..28b589f 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -1,19 +1,19 @@
@@ -4998,7 +5154,7 @@ index dc26369..6b8f70e 100644
      <string name="general_category">General</string>
      <string name="byedpi_category">ByeDPI</string>
      <string name="about_category">About</string>
-@@ -72,4 +72,19 @@
+@@ -72,4 +72,20 @@
      <string name="desync_https_category">HTTPS</string>
      <string name="byedpi_protocols_category">Protocols</string>
      <string name="byedpi_protocols_hint">Uncheck all to desync all traffic</string>
@@ -5017,6 +5173,7 @@ index dc26369..6b8f70e 100644
 +    <string name="details_template">Сеть: %1$s\nЛокальный IP: %2$s\nDNS: %3$s\nСтратегия: %4$s</string>
 +    <string name="source_original">Основано на ByeDPIAndroid (GPL-3.0)</string>
 +    <string name="source_strategies">Часть стратегий: ByeByeDPI (GPL-3.0)</string>
++    <string name="youtube_next">YouTube не грузится: другой вариант</string>
  </resources>
 diff --git a/app/src/main/res/values/themes.xml b/app/src/main/res/values/themes.xml
 index 5640a33..338ad2c 100644
